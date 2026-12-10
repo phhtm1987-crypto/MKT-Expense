@@ -12,7 +12,6 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
-<script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <style>
 :root{--teal:#2D7A6A;--teal-d:#1f5c4f;--tint:#E4EEEC;--red:#BA2226;--grey:#7A7D81;--ink:#1d2327;--line:#d7dfdd;--bg:#f5f8f7}
 *{box-sizing:border-box}
@@ -341,7 +340,7 @@ $('loginForm').onsubmit = function (ev) {
   ev.preventDefault(); $('lgBtn').disabled = true; msg('lgMsg', '');
   call('apiLogin', $('lgPass').value, APP_LINK).then(function (r) {
     S.token = r.token; try { localStorage.setItem('qx_t', r.token); } catch (e) {}
-    $('lgPass').value = ''; return boot();
+    $('lgPass').value = ''; return r.boot ? applyBoot(r.boot) : boot();
   }).catch(function (e) { msg('lgMsg', e.message); }).then(function () { $('lgBtn').disabled = false; });
 };
 function logout(silent) {
@@ -351,8 +350,9 @@ function logout(silent) {
 }
 $('logoutBtn').onclick = function () { logout(false); };
 
-function boot() {
-  return call('apiBootstrap', S.token, APP_LINK).then(function (b) {
+function boot() { return call('apiBootstrap', S.token, APP_LINK).then(applyBoot); }
+function applyBoot(b) {
+  {
     S.user = b.user; S.lists = b.lists; S.hospitals = b.hospitals; S.people = b.people; S.openText = b.openText || {};
     $('loginView').classList.add('hidden'); $('appView').classList.remove('hidden');
     var u = S.user;
@@ -361,15 +361,26 @@ function boot() {
     $('reportTab').classList.toggle('hidden', u.role === 'Product Specialist'); $('logBtn').classList.toggle('hidden', !u.owner);
     $('listTitle').textContent = u.role === 'Manager' ? 'All entries' : u.role === 'Supervisor' ? 'My team\'s entries' : 'My entries';
     buildForm(); resetForm();
+    setEntries(b.entries || []);
     try { checkBirthday(u); } catch (e) {}
-    return loadEntries();
-  });
+    setTimeout(function () { loadExcelLib().catch(function () {}); }, 1500);
+  }
 }
-function loadEntries() {
-  return call('apiListEntries', S.token).then(function (rows) {
-    S.entries = rows.sort(function (a, b) { return (b.Date + b['Submitted At']).localeCompare(a.Date + a['Submitted At']); });
-    renderList(); renderReport();
+function setEntries(rows) {
+  S.entries = rows.sort(function (a, b) { return (b.Date + b['Submitted At']).localeCompare(a.Date + a['Submitted At']); });
+  renderList(); renderReport();
+}
+function loadEntries() { return call('apiListEntries', S.token).then(setEntries); }
+/* Excel library is ~1 MB: load it in the background after sign-in, not before the page shows */
+var excelLib = null;
+function loadExcelLib() {
+  if (typeof ExcelJS !== 'undefined') return Promise.resolve();
+  if (!excelLib) excelLib = new Promise(function (res, rej) {
+    var sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js'; sc.async = true;
+    sc.onload = res; sc.onerror = function () { excelLib = null; rej(new Error('The Excel tool could not load. Check your internet connection.')); };
+    document.head.appendChild(sc);
   });
+  return excelLib;
 }
 
 
@@ -498,11 +509,13 @@ $('entryForm').onsubmit = function (ev) {
     Description: $('fDesc').value, 'Value (AED)': $('fVal').value
   };
   $('saveBtn').disabled = true;
-  call('apiSaveEntry', S.token, e).then(function (id) {
+  call('apiSaveEntry', S.token, e).then(function (rec) {
     var wasEdit = !!e.ID; resetForm();
-    msg('fMsg', (wasEdit ? 'Updated ' : 'Saved ') + id + ' · AED ' + fmt(e['Value (AED)']), true);
-    if (isNew && !S.hospitals.some(function (h) { return h[0].toLowerCase() === e.Hospital.toLowerCase(); })) S.hospitals.push([e.Hospital, e['Account Type'], e.Area]);
-    return loadEntries();
+    if (rec && typeof rec === 'object') {
+      var rest = S.entries.filter(function (x) { return x.ID !== rec.ID; }); rest.push(rec); setEntries(rest);
+    } else loadEntries();
+    msg('fMsg', (wasEdit ? 'Updated ' : 'Saved ') + (rec && rec.ID || rec) + ' · AED ' + fmt(e['Value (AED)']), true);
+    if (isNew && !S.hospitals.some(function (h) { return h[0].toLowerCase() === e.Hospital.toLowerCase(); })) S.hospitals.push([e.Hospital, e['Account Type'], e.Area, '']);
   }).catch(function (err) { msg('fMsg', err.message); }).then(function () { $('saveBtn').disabled = false; });
 };
 function editEntry(id) {
@@ -526,7 +539,7 @@ function editEntry(id) {
 function delEntry(id) {
   var e = S.entries.filter(function (x) { return x.ID === id; })[0] || {};
   ask('Delete this entry? ' + (e.Name && e.Username !== S.user.username ? e.Name + ' · ' : '') + (e.Date || '') + ' · ' + (e.Hospital || '') + ' · ' + (e['Activity Type'] || '') + ' · AED ' + fmt(e['Value (AED)']) + '. It will be removed from all reports (a copy is kept for Haitham).').then(function (ok) {
-    if (ok) call('apiDeleteEntry', S.token, id).then(loadEntries).catch(function (er) { msg('fMsg', er.message); showTab('entry'); });
+    if (ok) call('apiDeleteEntry', S.token, id).then(function () { setEntries(S.entries.filter(function (x) { return x.ID !== id; })); }).catch(function (er) { msg('fMsg', er.message); showTab('entry'); });
   });
 }
 
@@ -714,9 +727,8 @@ $('clearF').onclick = function () { REP.f = {}; REP.from = REP.to = ''; REP.pres
 /* ---- Excel ---- */
 $('dlBtn').onclick = function () {
   msg('rMsg', '');
-  if (typeof ExcelJS === 'undefined') { msg('rMsg', 'The Excel library did not load. Check your internet connection and reload the page.'); return; }
   $('dlBtn').disabled = true;
-  buildWorkbook().then(function (buf) {
+  loadExcelLib().then(buildWorkbook).then(function (buf) {
     var name = 'Marketing_Expenses_by_' + REP.pov.replace(/\s+/g, '_') + '_' + today() + '.xlsx';
     var blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
@@ -866,8 +878,8 @@ function drawLog() {
 }
 $('logBack').onclick = function () { showTab('entry'); };
 $('logRefresh').onclick = loadLog;
-$('logDl').onclick = function () {
-  if (typeof ExcelJS === 'undefined') { msg('lMsg', 'The Excel library did not load. Reload the page.'); return; }
+$('logDl').onclick = function () { loadExcelLib().then(logDownload).catch(function (e) { msg('lMsg', e.message); }); };
+function logDownload() {
   var rows = logRows(), wb = new ExcelJS.Workbook(), logoId = wb.addImage({ base64: LOGO_B64, extension: 'png' });
   var ws = wb.addWorksheet('Activity Log', { properties: { tabColor: { argb: TEAL } } });
   ws.columns = [{ width: 20 }, { width: 26 }, { width: 18 }, { width: 60 }, { width: 40 }, { width: 16 }];
